@@ -413,7 +413,7 @@ var A4_W = 2100, A4_H = 2970, DETECT_WORK = 1280; // 결과: A4 254dpi (음영�
 function $(id) { return document.getElementById(id); }
 
 // ------------------------------------------------------------------ 버전 표시 (안드로이드 앱과 번호를 같이 올림)
-var WEB_VER = '0.29';
+var WEB_VER = '0.30';
 var verLatest = null, verCheckedAt = 0;
 function showVer(state) {
   var b = $('ver'); if (!b) return;
@@ -1665,10 +1665,12 @@ function pump() {
 function sendOne(it) {
   it.status = 'send'; render();
   return blobToPdf(it.blob).then(b64)
-    .then(function (data) { return post({ token: KEY, name: it.name.replace(/\.(jpe?g|png)$/i, '.pdf'), data: data, later: true }); })
+    // later 없이 보냄 → 서버가 받은 요청 안에서 바로 분류까지 함. 도중에 화면이 꺼져 답을 못 받아도 서버는 끝까지 처리하고,
+    // 다시 보내면 같은 이름이라 '이미 받음'으로 끝남
+    .then(function (data) { return post({ token: KEY, name: it.name.replace(/\.(jpe?g|png)$/i, '.pdf'), data: data }); })
     .then(function (r) {
-      if (r && r.ok && !r.duplicate) processNow(r.saved || it.name.replace(/\.(jpe?g|png)$/i, '.pdf'), r.id);
       if (r && r.ok) { it.status = 'ok'; it.note = r.duplicate ? '이미 받음' : ''; dbDel(it.id); batch.ok++; }
+      else if (r && r.error === 'busy') { it.status = 'bad'; it.note = '서버 처리 중 — 잠시 뒤 다시 보냄'; batch.bad++; dbPut(it); }
       else { it.status = 'bad'; it.fatal = true; it.note = '실패: ' + ((r && r.error) || '알 수 없음'); batch.bad++; dbPut(it); }
     })
     .catch(function (e) { it.status = 'bad'; it.note = '실패 — 인터넷 되면 다시 보냄'; batch.bad++; dbPut(it); console.error(e); })
