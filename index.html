@@ -413,7 +413,7 @@ var A4_W = 2100, A4_H = 2970, DETECT_WORK = 1280; // 결과: A4 254dpi (음영�
 function $(id) { return document.getElementById(id); }
 
 // ------------------------------------------------------------------ 버전 표시 (안드로이드 앱과 번호를 같이 올림)
-var WEB_VER = '0.30';
+var WEB_VER = '0.31';
 var verLatest = null, verCheckedAt = 0;
 function showVer(state) {
   var b = $('ver'); if (!b) return;
@@ -1496,7 +1496,9 @@ $('auto').onclick = function () { autoOn = !autoOn; shot.resetSteady(); showHint
 document.addEventListener('visibilitychange', function () { if (document.hidden && stream) closeCamera(); });
 
 // ------------------------------------------------------------------ 설정 (이 폰에만 저장)
-var DEFAULTS = { instant: false, sound: true, filter: 'v2' };
+var DEFAULTS = { instant: true, sound: true, filter: 'v2' };
+// '찍자마자 바로 보내기'를 기본으로 (찍는 동안 앞 장이 미리 올라가 분류까지 끝남). 예전 설정이 남아 있어도 한 번만 켬 (앱과 같음)
+try { if (!localStorage.getItem('as_instmig')) { localStorage.setItem('as_instant', '1'); localStorage.setItem('as_instmig', '1'); } } catch (e) {}
 // 음영완화(v2)가 생기기 전에 고른 필터가 남아 있으면 한 번만 음영완화로 바꿈 (앱 DocFilters 와 같음)
 try { if (!localStorage.getItem('as_v2mig')) { localStorage.setItem('as_filter', 'v2'); localStorage.setItem('as_v2mig', '1'); } } catch (e) {}
 function setting(k) {
