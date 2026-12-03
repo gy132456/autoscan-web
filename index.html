@@ -133,6 +133,9 @@
   #modepick .opt span { font-size:13px; color:var(--sub); }
   #modepick .opt.last { border-color:var(--pri); }
   #modepick .cancel { width:100%; min-height:44px; color:var(--sub); background:transparent; border:0; }
+  /* 보내는 중일 때 '전송 취소' (앱 첫 화면과 같음) */
+  #cancelsend { display:block; width:100%; margin-top:8px; min-height:44px; border-radius:10px; border:1.5px solid var(--bad); color:var(--bad); background:transparent; font-weight:700; }
+  #cancelsend[hidden] { display:none; }
   #shutter { justify-self:center; width:78px; height:78px; padding:0; border-radius:50%; background:#fff; box-shadow:0 0 0 4px #000, 0 0 0 8px #fff; }
   #shutter:active { transform:scale(.92); background:#dfe3e6; }
   #shutter.busy { background:#cfd5d9; }
@@ -190,6 +193,7 @@
   <div class="secthead" id="ghead" hidden><b id="gcount"></b><button id="clear" class="link">모두 지우기</button></div>
   <div id="grid" class="grid"></div>
   <div id="msg" class="msg"></div>
+  <button id="cancelsend" hidden>전송 취소</button>
   <div id="cvstate">스캔 기능 준비 중…</div>
 
   <details class="card set">
@@ -432,7 +436,7 @@ var A4_W = 2100, A4_H = 2970, DETECT_WORK = 1280; // 결과: A4 254dpi (음영�
 function $(id) { return document.getElementById(id); }
 
 // ------------------------------------------------------------------ 버전 표시 (안드로이드 앱과 번호를 같이 올림)
-var WEB_VER = '0.32';
+var WEB_VER = '0.33';
 var verLatest = null, verCheckedAt = 0;
 function showVer(state) {
   var b = $('ver'); if (!b) return;
@@ -1654,6 +1658,7 @@ function render() {
   $('empty').hidden = items.length > 0; $('ghead').hidden = !items.length;
   $('gcount').textContent = '사진 ' + items.length + '장' + (left ? ' · 보낼 사진 ' + left + '장' : '');
   $('clear').hidden = sending || !items.some(function (it) { return it.status !== 'ok'; });
+  $('cancelsend').hidden = !sending;
 }
 
 // ------------------------------------------------------------------ 보내기 (3장씩 동시에, 실패하면 인터넷이 돌아올 때 자동으로 다시)
@@ -1662,9 +1667,10 @@ function post(obj) {
   // 2분 넘게 답이 없으면 실패로 보고 나중에 다시 (파일 이름이 같아 서버에 두 번 들어가지 않음)
   var ctl = window.AbortController ? new AbortController() : null;
   var t = ctl ? setTimeout(function () { ctl.abort(); }, 120000) : 0;
+  if (ctl) inflight.push(ctl);
   return fetch(API, { method: 'POST', body: JSON.stringify(obj), headers: { 'Content-Type': 'text/plain;charset=utf-8' }, signal: ctl ? ctl.signal : undefined })
     .then(function (r) { return r.json(); })
-    .finally(function () { clearTimeout(t); });
+    .finally(function () { clearTimeout(t); if (ctl) inflight = inflight.filter(function (c) { return c !== ctl; }); });
 }
 function b64(blob) {
   return new Promise(function (ok, bad) {
@@ -1677,7 +1683,19 @@ function nameFor(it) {
     '_web' + session + '_p' + (it.id % 100000000) + '_D' + (it.insp || inspDay).replace(/-/g, '') + '.pdf';
 }
 
-var active = 0, batch = null;
+var active = 0, batch = null, inflight = [], sendGen = 0;
+/** 전송 취소: 아직 안 간 사진은 보내지 않고 목록에 남김(다시 보내기·지우기 가능). 올라가는 중인 것도 끊음.
+ *  이미 서버에 도착한 사진은 그대로 분류됨 */
+function cancelSending() {
+  sendGen++;
+  items.forEach(function (it) {
+    if (it.status === 'queued') { it.status = 'wait'; it.want = false; it.note = ''; dbPut(it); }
+  });
+  inflight.slice().forEach(function (c) { try { c.abort(); } catch (e) {} });
+  if (batch) batch.cancelled = true;
+  render();
+}
+$('cancelsend').onclick = cancelSending;
 function enqueue(list) {
   list = list.filter(function (it) { return items.indexOf(it) >= 0 && (it.status === 'wait' || it.status === 'bad'); });
   if (!list.length) return;
@@ -1701,24 +1719,32 @@ function pump() {
 }
 function sendOne(it) {
   it.status = 'send'; render();
+  var gen = sendGen;
+  function cancelled(r) { // 취소한 뒤 끝난 요청: 서버가 받았으면 '보냄', 아니면 목록에 남김
+    if (gen === sendGen || (r && r.ok)) return false;
+    it.status = 'wait'; it.want = false; it.note = '전송 취소함'; dbPut(it); return true;
+  }
   return blobToPdf(it.blob).then(b64)
     // later 없이 보냄 → 서버가 받은 요청 안에서 바로 분류까지 함. 도중에 화면이 꺼져 답을 못 받아도 서버는 끝까지 처리하고,
     // 다시 보내면 같은 이름이라 '이미 받음'으로 끝남
-    .then(function (data) { return post({ token: KEY, name: it.name.replace(/\.(jpe?g|png)$/i, '.pdf'), data: data }); })
+    .then(function (data) { if (gen !== sendGen) throw new Error('전송 취소'); return post({ token: KEY, name: it.name.replace(/\.(jpe?g|png)$/i, '.pdf'), data: data }); })
     .then(function (r) {
+      if (cancelled(r)) return;
       if (r && r.ok) { it.status = 'ok'; it.note = r.duplicate ? '이미 받음' : ''; dbDel(it.id); batch.ok++; }
       else if (r && r.error === 'busy') { it.status = 'bad'; it.note = '서버 처리 중 — 잠시 뒤 다시 보냄'; batch.bad++; dbPut(it); }
       else { it.status = 'bad'; it.fatal = true; it.note = '실패: ' + ((r && r.error) || '알 수 없음'); batch.bad++; dbPut(it); }
     })
-    .catch(function (e) { it.status = 'bad'; it.note = '실패 — 인터넷 되면 다시 보냄'; batch.bad++; dbPut(it); console.error(e); })
+    .catch(function (e) { if (cancelled(null)) return; it.status = 'bad'; it.note = '실패 — 인터넷 되면 다시 보냄'; batch.bad++; dbPut(it); console.error(e); })
     .then(render);
 }
 function finishBatch() {
   dropWake('send');
   var b = batch; batch = null; if (!b) return;
   var m = $('msg');
+  var kept = items.filter(function (it) { return it.status === 'wait'; }).length;
+  if (b.cancelled) { m.className = 'msg'; m.textContent = '전송을 취소했습니다. ' + (b.ok ? '이미 보낸 ' + b.ok + '장은 분류됩니다. ' : '') + (kept ? '남은 ' + kept + '장은 [보내기]로 다시 보내거나 × 로 지우세요.' : ''); render(); return; }
   if (b.bad) { m.className = 'msg bad'; m.textContent = b.ok + '장 보냄, ' + b.bad + '장 실패. 인터넷이 되면 자동으로 다시 보냅니다(이 화면을 열어 두세요).'; }
-  else { m.className = 'msg ok'; m.textContent = b.ok + '장 전송 완료. 1~2분 뒤 검사일자 폴더에 들어갑니다.'; setTimeout(loadRecent, 70000); }
+  else { m.className = 'msg ok'; m.textContent = b.ok + '장 전송 완료 — 검사일자 폴더로 분류됐습니다.'; setTimeout(loadRecent, 3000); }
   render();
 }
 function sendAll() { enqueue(items.filter(function (it) { return it.status === 'wait' || it.status === 'bad'; })); }
