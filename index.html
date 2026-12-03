@@ -123,6 +123,16 @@
   #poptag { position:absolute; left:50%; bottom:14px; transform:translateX(-50%); background:rgba(21,165,126,.95); color:#fff; font-weight:700; font-size:14px;
             padding:6px 14px; border-radius:16px; opacity:0; transition:opacity .2s; pointer-events:none; z-index:6; }
   #poptag.on { opacity:1; }
+  /* 카메라 버튼 → 자동/수동 고르기 (앱의 고르기 창과 같은 두 가지) */
+  #modepick { position:fixed; inset:0; z-index:30; background:rgba(0,0,0,.45); display:flex; align-items:flex-end; justify-content:center; }
+  #modepick[hidden] { display:none !important; }
+  #modepick .sheet { width:100%; max-width:520px; background:var(--card); color:var(--ink); border-radius:16px 16px 0 0; padding:16px 16px calc(env(safe-area-inset-bottom) + 16px); }
+  #modepick h3 { margin:0 0 12px; font-size:17px; }
+  #modepick .opt { display:block; width:100%; text-align:left; padding:14px 16px; margin-bottom:10px; border-radius:12px; border:1.5px solid var(--line); background:var(--card); color:var(--ink); }
+  #modepick .opt b { display:block; font-size:17px; }
+  #modepick .opt span { font-size:13px; color:var(--sub); }
+  #modepick .opt.last { border-color:var(--pri); }
+  #modepick .cancel { width:100%; min-height:44px; color:var(--sub); background:transparent; border:0; }
   #shutter { justify-self:center; width:78px; height:78px; padding:0; border-radius:50%; background:#fff; box-shadow:0 0 0 4px #000, 0 0 0 8px #fff; }
   #shutter:active { transform:scale(.92); background:#dfe3e6; }
   #shutter.busy { background:#cfd5d9; }
@@ -221,6 +231,15 @@
   <button id="start" class="fab" aria-label="스캔 시작"><svg class="i" viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13.5" r="3.5"/></svg></button>
   <button id="send" class="dockbtn" disabled><svg class="i" viewBox="0 0 24 24"><path d="M12 16V4M7 9l5-5 5 5M5 14v5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5"/></svg><span id="sendtxt">보내기</span><span class="badge" id="sendn" hidden></span></button>
 </nav>
+
+<div id="modepick" hidden>
+  <div class="sheet" role="dialog" aria-label="촬영 방식 고르기">
+    <h3>어떻게 찍을까요?</h3>
+    <button class="opt" id="pick_auto"><b>자동 촬영</b><span>종이를 비추면 테두리가 잡힐 때 저절로 찍힘</span></button>
+    <button class="opt" id="pick_manual"><b>수동 촬영</b><span>셔터(하얀 원)를 눌러 한 장씩 직접 찍기</span></button>
+    <button class="cancel" id="pick_cancel">취소</button>
+  </div>
+</div>
 
 <section id="cam" hidden>
   <div id="ctop">
@@ -413,7 +432,7 @@ var A4_W = 2100, A4_H = 2970, DETECT_WORK = 1280; // 결과: A4 254dpi (음영�
 function $(id) { return document.getElementById(id); }
 
 // ------------------------------------------------------------------ 버전 표시 (안드로이드 앱과 번호를 같이 올림)
-var WEB_VER = '0.31';
+var WEB_VER = '0.32';
 var verLatest = null, verCheckedAt = 0;
 function showVer(state) {
   var b = $('ver'); if (!b) return;
@@ -1479,7 +1498,23 @@ function thump(t, dur, f0, f1, vol) {
   o.connect(g); g.connect(actx.destination); o.start(t); o.stop(t + dur + 0.01);
 }
 
-$('start').onclick = function () { unlockAudio(); openCamera(); };
+// 카메라 버튼: 자동/수동을 먼저 고름 (마지막에 고른 쪽을 테두리로 표시)
+$('start').onclick = function () {
+  unlockAudio();
+  var last = '1'; try { last = localStorage.getItem('as_lastauto') || '1'; } catch (e) {}
+  $('pick_auto').className = 'opt' + (last === '1' ? ' last' : '');
+  $('pick_manual').className = 'opt' + (last === '0' ? ' last' : '');
+  $('modepick').hidden = false;
+};
+function startWith(auto) {
+  $('modepick').hidden = true;
+  try { localStorage.setItem('as_lastauto', auto ? '1' : '0'); } catch (e) {}
+  autoOn = auto; openCamera();
+}
+$('pick_auto').onclick = function () { startWith(true); };
+$('pick_manual').onclick = function () { startWith(false); };
+$('pick_cancel').onclick = function () { $('modepick').hidden = true; };
+$('modepick').onclick = function (e) { if (e.target === $('modepick')) $('modepick').hidden = true; };
 // ✓ / 마지막 사진 → 이번에 찍은 사진 편집 화면으로
 function finishCamera() {
   var mine = camItems.filter(function (it) { return items.indexOf(it) >= 0; });
