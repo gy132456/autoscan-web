@@ -436,7 +436,7 @@ var A4_W = 2100, A4_H = 2970, DETECT_WORK = 1280; // 결과: A4 254dpi (음영�
 function $(id) { return document.getElementById(id); }
 
 // ------------------------------------------------------------------ 버전 표시 (안드로이드 앱과 번호를 같이 올림)
-var WEB_VER = '0.34';
+var WEB_VER = '0.35';
 var verLatest = null, verCheckedAt = 0;
 function showVer(state) {
   var b = $('ver'); if (!b) return;
@@ -502,6 +502,24 @@ window.Module = { onRuntimeInitialized: setReady };
   cvWait.then(function () { window.cvLoadMs = Math.round(performance.now() - t0); });
   document.head.appendChild(s);
 })();
+
+// ==== 보정 워커 공유 시작 ==== (여기부터 '공유 끝'까지는 화면과 보정 워커(startProcWorker)가 같은 코드를 씀 → document·window·$ 쓰지 말 것)
+// 그림 도우미: 화면에서는 <canvas>, 워커에서는 OffscreenCanvas. cv.imread / cv.imshow 와 같은 계산
+function newCanvas(w, h) {
+  if (typeof document !== 'undefined') { var c = document.createElement('canvas'); c.width = w; c.height = h; return c; }
+  return new OffscreenCanvas(w, h);
+}
+function readMat(c) { return cv.matFromImageData(c.getContext('2d').getImageData(0, 0, c.width, c.height)); }
+function matToCanvas(m) {
+  var rgba = new cv.Mat();
+  if (m.type() === cv.CV_8UC1) cv.cvtColor(m, rgba, cv.COLOR_GRAY2RGBA);
+  else if (m.type() === cv.CV_8UC3) cv.cvtColor(m, rgba, cv.COLOR_RGB2RGBA);
+  else m.copyTo(rgba);
+  var c = newCanvas(rgba.cols, rgba.rows);
+  c.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(rgba.data), rgba.cols, rgba.rows), 0, 0);
+  rgba.delete();
+  return c;
+}
 
 // ------------------------------------------------------------------ 문서 테두리 찾기 (안드로이드 앱 DocProcessor 와 같은 방식)
 // 모서리 찾기: 창가 반사로 바깥이 더 밝은 한 변 허용·밝은 종이 영역 재시도·바깥 테두리 우선 (Claude + Codex, 안드로이드 DocProcessor 와 같음)
@@ -828,10 +846,10 @@ function detectQuad(canvas) {
   var s = Math.min(1, DETECT_WORK / Math.max(canvas.width, canvas.height));
   var sm = canvas;
   if (s < 1) {
-    sm = document.createElement('canvas'); sm.width = Math.round(canvas.width * s); sm.height = Math.round(canvas.height * s);
+    sm = newCanvas(Math.round(canvas.width * s), Math.round(canvas.height * s));
     var g = sm.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(canvas, 0, 0, sm.width, sm.height);
   }
-  var src = cv.imread(sm), q = null;
+  var src = readMat(sm), q = null;
   try {
     q = findDoc(src, DETECT_WORK);
     if (q && !docShapeOk(q)) q = null; // 가까이 찍어 종이 끝이 안 보일 때 표 안의 가로 띠를 종이로 착각한 것 → 버림
@@ -1064,7 +1082,7 @@ function filterOf(it) { return (it && FILTERS.indexOf(it.filter) >= 0) ? it.filt
 /** 캔버스를 90°×rot 만큼 시계 방향으로 돌림 */
 function rotCanvas(c, rot) {
   rot = ((rot || 0) % 4 + 4) % 4; if (!rot) return c;
-  var o = document.createElement('canvas'); o.width = rot % 2 ? c.height : c.width; o.height = rot % 2 ? c.width : c.height;
+  var o = newCanvas(rot % 2 ? c.height : c.width, rot % 2 ? c.width : c.height);
   var g = o.getContext('2d'); g.translate(o.width / 2, o.height / 2); g.rotate(rot * Math.PI / 2); g.drawImage(c, -c.width / 2, -c.height / 2);
   return o;
 }
@@ -1072,7 +1090,7 @@ function rotCanvas(c, rot) {
 function makeDoc(canvas, q, mode, rot) {
   var src = null, img = null;
   try {
-    src = cv.imread(canvas);
+    src = readMat(canvas);
     img = new cv.Mat(); cv.cvtColor(src, img, cv.COLOR_RGBA2RGB);
     src.delete(); src = null;
     if (q) {
@@ -1084,8 +1102,7 @@ function makeDoc(canvas, q, mode, rot) {
       if (r < 1) { var rs = new cv.Mat(); cv.resize(img, rs, new cv.Size(0, 0), r, r, cv.INTER_AREA); img.delete(); img = rs; }
     }
     var flat = enhanceDoc(img, mode || settingStr('filter')); img.delete(); img = null;
-    var outC = document.createElement('canvas');
-    cv.imshow(outC, flat); flat.delete();
+    var outC = matToCanvas(flat); flat.delete();
     return rotCanvas(outC, rot);
   } catch (e) {
     console.error(e);
@@ -1093,6 +1110,7 @@ function makeDoc(canvas, q, mode, rot) {
     return rotCanvas(canvas, rot);
   }
 }
+// ==== 보정 워커 공유 끝 ====
 /** → 보낼 JPEG Blob */
 function renderOut(canvas, q, mode, rot) {
   if (!cvReady) return toBlob(rotCanvas(canvas, rot));
@@ -1101,29 +1119,50 @@ function renderOut(canvas, q, mode, rot) {
   return toBlob(makeDoc(canvas, q, m, rot), null, m === 'v2' ? 'image/png' : null);
 }
 
-/** 찍은 사진 → { orig: 원본 JPEG, quad: 찾은 모서리, blob: 보정본 } (모서리 조정 때 원본에서 다시 만듦) */
+/** 찍은 사진 → { orig: 원본 JPEG, quad: 찾은 모서리, blob: 보정본, pdf: 보낼 PDF } (모서리 조정 때 원본에서 다시 만듦)
+ *  보정 워커가 있으면 워커에서 (카메라 화면이 멈추지 않아 바로 다음 장을 찍을 수 있음), 없거나 실패하면 화면에서 */
 function processShot(canvas, hint) {
   return (cvReady ? Promise.resolve() : cvWait).then(function () {
-    var q = null;
-    try { q = detectQuad(canvas); } catch (e) { console.error(e); }
-    // 그래도 못 찾으면 찍는 순간 미리보기에서 잡혀 있던 테두리를 씀 (사진과 화면 비율이 같을 때만)
-    if (!q && hint && Math.abs(hint.aspect - canvas.width / canvas.height) < 0.02 &&
-        docShapeOk(hint.q.map(function (p) { return { x: p.x * canvas.width, y: p.y * canvas.height }; }))) q = hint.q;
     var mode = settingStr('filter');
-    return Promise.all([origBlob(canvas), renderOut(canvas, q, mode, 0)]).then(function (r) {
-      return { orig: r[0], quad: q, blob: r[1], filter: mode, rot: 0 };
+    if (procOk()) return procRun(canvas, hint, mode).catch(function (e) {
+      console.warn('보정 워커 실패 → 화면에서 처리', e); return shotCore(canvas, hint, mode);
     });
+    return shotCore(canvas, hint, mode);
+  }).then(function (r) {
+    if (r.out && r.out !== canvas) freeCanvas(r.out);
+    return { orig: r.orig, quad: r.quad, blob: r.blob, filter: r.filter, rot: 0, pdf: r.pdf || null };
   });
 }
-function toBlob(c, qual, type) { return new Promise(function (ok) { c.toBlob(ok, type || 'image/jpeg', qual || QUALITY); }); }
+// ==== 보정 워커 공유 시작 ====
+function toBlob(c, qual, type) {
+  if (c.convertToBlob) return c.convertToBlob({ type: type || 'image/jpeg', quality: qual || QUALITY });
+  return new Promise(function (ok) { c.toBlob(ok, type || 'image/jpeg', qual || QUALITY); });
+}
 function origBlob(c) {
   var d = fit(c.width, c.height, ORIG_SIDE);
   if (d.w !== c.width) {
-    var o = document.createElement('canvas'); o.width = d.w; o.height = d.h;
-    var g = o.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(c, 0, 0, d.w, d.h); c = o;
+    var o = newCanvas(d.w, d.h);
+    var g = o.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(c, 0, 0, d.w, d.h);
+    return toBlob(o, ORIG_QUALITY).then(function (b) { freeCanvas(o); return b; });
   }
   return toBlob(c, ORIG_QUALITY);
 }
+/** 큰 임시 캔버스 메모리를 바로 돌려줌 (아이폰 사파리는 캔버스 메모리 한도가 작음) */
+function freeCanvas(c) { if (c) { c.width = 1; c.height = 1; } }
+/** 찍은 사진(캔버스) 한 장 처리: 모서리 찾기 → 원본 JPEG + 보정본(음영완화는 PNG, 나머지 JPEG). 화면·워커 같은 코드 */
+function shotCore(canvas, hint, mode) {
+  var q = null;
+  try { q = detectQuad(canvas); } catch (e) { console.error(e); }
+  // 그래도 못 찾으면 찍는 순간 미리보기에서 잡혀 있던 테두리를 씀 (사진과 화면 비율이 같을 때만)
+  if (!q && hint && Math.abs(hint.aspect - canvas.width / canvas.height) < 0.02 &&
+      docShapeOk(hint.q.map(function (p) { return { x: p.x * canvas.width, y: p.y * canvas.height }; }))) q = hint.q;
+  var out = makeDoc(canvas, q, mode, 0);
+  return Promise.all([origBlob(canvas), toBlob(out, null, mode === 'v2' ? 'image/png' : null)]).then(function (r) {
+    return { orig: r[0], quad: q, blob: r[1], filter: mode, out: out };
+  });
+}
+function fit(w, h, long) { var s = Math.min(1, long / Math.max(w, h)); return { w: Math.round(w * s), h: Math.round(h * s) }; }
+// ==== 보정 워커 공유 끝 ====
 function blobToCanvas(blob) {
   return new Promise(function (ok, bad) {
     var u = URL.createObjectURL(blob), img = new Image();
@@ -1135,8 +1174,8 @@ function blobToCanvas(blob) {
     img.src = u;
   });
 }
-function fit(w, h, long) { var s = Math.min(1, long / Math.max(w, h)); return { w: Math.round(w * s), h: Math.round(h * s) }; }
 
+// ==== 보정 워커 공유 시작 ====
 // ------------------------------------------------------------------ PDF 만들기 (보정 이미지를 그대로 한 페이지에, 다시 압축하지 않음)
 // 안드로이드 PdfMaker.kt 와 같은 구조. A4(595.2756×841.8898pt), 가로 문서는 가로 페이지, 비율 유지·가운데.
 //  - PNG(무손실) 보정본 → 회색/컬러 픽셀을 zlib(FlateDecode, 무손실)로 넣음
@@ -1168,27 +1207,29 @@ function buildPdf(img) {
 }
 /** zlib 압축 (브라우저 CompressionStream 'deflate' = zlib 형식, PDF FlateDecode 와 같음) */
 function zlibBytes(u8) {
-  if (!window.CompressionStream) return Promise.reject(new Error('이 브라우저는 압축을 지원하지 않습니다 (iOS 16.4 이상 필요)'));
+  if (!self.CompressionStream) return Promise.reject(new Error('이 브라우저는 압축을 지원하지 않습니다 (iOS 16.4 이상 필요)'));
   var cs = new CompressionStream('deflate');
   var res = new Response(new Blob([u8]).stream().pipeThrough(cs)).arrayBuffer();
   return res.then(function (ab) { return new Uint8Array(ab); });
 }
-/** 보정본 Blob(PNG/JPEG) → PDF Blob. PNG 는 픽셀 그대로, JPEG 는 바이트 그대로 */
-function blobToPdf(blob) {
+/** 캔버스 픽셀(무손실) → PDF 그림 (회색이면 1채널) */
+function canvasPdfImg(c) {
+  var d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, n = c.width * c.height, gray = true, i;
+  for (i = 0; i < n && gray; i++) if (d[i * 4] !== d[i * 4 + 1] || d[i * 4] !== d[i * 4 + 2]) gray = false;
+  var raw = new Uint8Array(n * (gray ? 1 : 3));
+  if (gray) for (i = 0; i < n; i++) raw[i] = d[i * 4];
+  else for (i = 0; i < n; i++) { raw[i * 3] = d[i * 4]; raw[i * 3 + 1] = d[i * 4 + 1]; raw[i * 3 + 2] = d[i * 4 + 2]; }
+  return zlibBytes(raw).then(function (z) { return { w: c.width, h: c.height, comps: gray ? 1 : 3, filter: 'FlateDecode', data: z }; });
+}
+/** 보정본 Blob(PNG/JPEG) → PDF Blob. PNG 는 픽셀 그대로(pngCanvas: 그 PNG 를 만든 캔버스가 있으면 다시 풀지 않음), JPEG 는 바이트 그대로 */
+function pdfOf(blob, pngCanvas, decode) {
   return blob.arrayBuffer().then(function (ab) {
     var u8 = new Uint8Array(ab);
     if (u8[0] === 0xFF && u8[1] === 0xD8) {
       var sz = jpegSize(u8);
       return { w: sz.w, h: sz.h, comps: sz.comps, filter: 'DCTDecode', data: u8 };
     }
-    return blobToCanvas(blob).then(function (c) {
-      var d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, n = c.width * c.height, gray = true, i;
-      for (i = 0; i < n && gray; i++) if (d[i * 4] !== d[i * 4 + 1] || d[i * 4] !== d[i * 4 + 2]) gray = false;
-      var raw = new Uint8Array(n * (gray ? 1 : 3));
-      if (gray) for (i = 0; i < n; i++) raw[i] = d[i * 4];
-      else for (i = 0; i < n; i++) { raw[i * 3] = d[i * 4]; raw[i * 3 + 1] = d[i * 4 + 1]; raw[i * 3 + 2] = d[i * 4 + 2]; }
-      return zlibBytes(raw).then(function (z) { return { w: c.width, h: c.height, comps: gray ? 1 : 3, filter: 'FlateDecode', data: z }; });
-    });
+    return (pngCanvas ? Promise.resolve(pngCanvas) : decode(blob)).then(canvasPdfImg);
   }).then(function (img) { return new Blob([buildPdf(img)], { type: 'application/pdf' }); });
 }
 /** JPEG 크기·색 수 (SOF 마커) */
@@ -1203,41 +1244,174 @@ function jpegSize(u8) {
   }
   throw new Error('JPEG 크기를 읽을 수 없습니다');
 }
+// ==== 보정 워커 공유 끝 ====
+function blobToPdf(blob) { return pdfOf(blob, null, blobToCanvas); }
+
+// ------------------------------------------------------------------ 보정 워커 (v0.35, Claude + Codex)
+// 찍은 사진 보정(모서리 찾기·펴기·음영완화·PNG/JPEG·PDF)은 아이폰에서 한 장에 몇 초 걸려, 화면에서 하면 그동안 카메라 분석이 멈춰
+// 종이를 바꿔도 못 알아채고 '다음 문서로 바꿔 주세요'에서 막혔음 → 따로 도는 워커에서 처리.
+// 워커는 index.html 의 '보정 워커 공유' 부분과 음영완화 v2 스크립트를 그대로 받아 씀(같은 코드 = 같은 결과).
+// 한 번에 한 장씩만 넘김(메모리). 워커가 없거나 실패하면 그 장은 화면에서 처리하고 이후로는 워커를 쓰지 않음.
+var procW = null, procReady = false, procDead = false, procJobs = {}, procSeq = 0, procChain = Promise.resolve(), procWhy = '', procLastMs = 0;
+function procOk() { return procReady && !procDead && !!procW; }
+function procSrc() {
+  var MK = '// ==== 보정 워커 공유 ', A = MK + '시작 ====', B = MK + '끝 ====', parts = [], main = '';
+  Array.prototype.forEach.call(document.scripts, function (s) {
+    var t = s.text || '';
+    if (t.indexOf('root.V2Kernel' + '=api') >= 0 || t.indexOf('api.setLUT' + '(b)') >= 0) parts.push(t);
+    else if (t.indexOf(A) >= 0) main = t;
+  });
+  var at = 0, n = 0;
+  while (true) {
+    var i = main.indexOf(A, at); if (i < 0) break;
+    var j = main.indexOf(B, i); if (j < 0) break;
+    parts.push(main.slice(i, j)); at = j + B.length; n++;
+  }
+  return parts.length >= 4 && n >= 3 ? parts.join('\n;\n') : '';
+}
+/* 워커 안에서 도는 부분 (toString 으로 넘김) */
+function procWorkerMain() {
+  // opencv.js 는 자기 위치 옆의 opencv.wasm 을 받는데, 이 워커는 blob: 주소라 위치를 못 찾음 → 원래 주소로 바꿔 줌
+  var nativeFetch = self.fetch;
+  self.fetch = function (u, o) {
+    if (typeof u === 'string' && /opencv\.wasm/.test(u) && u.indexOf(BASE) !== 0) u = BASE + 'opencv.wasm';
+    return nativeFetch.call(self, u, o);
+  };
+  var isReady = false;
+  function ready() { if (isReady) return; isReady = true; cvReady = true; postMessage({ ready: true }); }
+  try { importScripts(BASE + 'opencv.js?v=4.10.0'); } catch (e) { postMessage({ fail: 'opencv: ' + e }); return; }
+  if (self.cv && typeof self.cv.then === 'function') self.cv.then(function (m) { self.cv = m; ready(); });
+  else if (self.cv && self.cv.Mat) ready();
+  var chain = Promise.resolve();
+  self.onmessage = function (e) { var d = e.data; chain = chain.then(function () { return job(d); }); };
+  function job(d) {
+    var t0 = performance.now(), c = null;
+    return Promise.resolve().then(function () {
+      var bmp = d.bmp;
+      c = newCanvas(bmp.width, bmp.height); c.getContext('2d').drawImage(bmp, 0, 0); bmp.close();
+      return shotCore(c, d.hint, d.mode);
+    }).then(function (r) {
+      return pdfOf(r.blob, d.mode === 'v2' ? r.out : null, null).then(function (pdf) {
+        if (r.out !== c) freeCanvas(r.out);
+        postMessage({ id: d.id, ok: true, orig: r.orig, quad: r.quad, blob: r.blob, filter: r.filter, pdf: pdf, ms: Math.round(performance.now() - t0) });
+      });
+    }).catch(function (err) {
+      postMessage({ id: d.id, ok: false, error: String((err && err.message) || err) });
+    }).then(function () { if (c) { c.width = 1; c.height = 1; } });
+  }
+}
+function procKill(why) {
+  if (procDead) return;
+  procDead = true; procReady = false; procWhy = why; console.warn('보정 워커 끔: ' + why);
+  try { if (procW) procW.terminate(); } catch (e) {}
+  procW = null;
+  Object.keys(procJobs).forEach(function (k) { var j = procJobs[k]; delete procJobs[k]; j.bad(new Error('워커 꺼짐: ' + why)); });
+}
+function startProcWorker() {
+  if (procW || procDead) return;
+  if (!window.Worker || !window.OffscreenCanvas || !window.createImageBitmap || !window.CompressionStream) { procKill('지원 안 됨'); return; }
+  try {
+    var src = procSrc(); if (!src) { procKill('공유 코드 못 찾음'); return; }
+    var base = new URL('.', location.href).href;
+    var pre = 'var A4_W=' + A4_W + ',A4_H=' + A4_H + ',DETECT_WORK=' + DETECT_WORK + ',QUALITY=' + QUALITY +
+      ',ORIG_SIDE=' + ORIG_SIDE + ',ORIG_QUALITY=' + ORIG_QUALITY + ',cvReady=false,BASE=' + JSON.stringify(base) + ';\n';
+    var url = URL.createObjectURL(new Blob([pre + src + '\n;(' + procWorkerMain.toString() + ')();\n'], { type: 'text/javascript' }));
+    procW = new Worker(url);
+    procW.onmessage = function (e) {
+      var d = e.data || {};
+      if (d.ready) { procReady = true; return; }
+      if (d.fail) { procKill(d.fail); return; }
+      var j = procJobs[d.id]; if (!j) return;
+      delete procJobs[d.id];
+      if (d.ok) { procLastMs = d.ms; j.ok(d); } else { j.bad(new Error(d.error)); procKill('처리 오류: ' + d.error); }
+    };
+    procW.onerror = function (e) { procKill('오류: ' + (e && e.message)); };
+    procW.onmessageerror = function () { procKill('메시지 오류'); };
+    setTimeout(function () { if (!procReady) procKill('준비 시간 초과'); }, 90000);
+  } catch (e) { procKill(String(e)); }
+}
+/** 워커에 한 장 맡김 (앞 장이 끝나야 다음 장을 넘김). 실패하면 거절 → 화면에서 처리 */
+function procRun(canvas, hint, mode) {
+  var p = procChain.then(function () {
+    if (!procOk()) throw new Error('워커 꺼짐');
+    return createImageBitmap(canvas).then(function (bmp) {
+      return new Promise(function (ok, bad) {
+        var id = ++procSeq;
+        var t = setTimeout(function () { if (procJobs[id]) { delete procJobs[id]; bad(new Error('시간 초과')); procKill('시간 초과'); } }, 60000);
+        procJobs[id] = { ok: function (r) { clearTimeout(t); ok(r); }, bad: function (e) { clearTimeout(t); bad(e); } };
+        procW.postMessage({ id: id, bmp: bmp, hint: hint, mode: mode }, [bmp]);
+      });
+    });
+  });
+  procChain = p.catch(function () {});
+  return p;
+}
+cvWait.then(function () { if (cvReady) setTimeout(startProcWorker, 300); });
 
 // ------------------------------------------------------------------ 자동 연속 촬영 판단 (안드로이드 AutoShot 과 같음)
-var STEADY_MS = 900, STEADY_TOL = 0.025, FLICKER_MS = 300, GONE_MS = 500, MOVED = 0.12, COOLDOWN_MS = 1500;
+// v0.35 연속 촬영 빠르게 (Claude + Codex): 가만히 700ms(900), 찍은 뒤 최소 900ms(1500), 사라짐 350ms(500).
+//  '다음 문서 확인' 뒤에는 최소 대기와 가만히 있는 시간을 겹쳐 셈(예전엔 대기가 끝나야 셈 시작 → 1.5+0.9초).
+//  저장이 밀려도 판단(onFrame)은 계속 → 그사이 종이를 바꾼 것도 알아챔. canFire=false 면 찍기만 미룸.
+//  분석이 GAP_MS 넘게 끊기면 그사이 움직였을 수 있어 가만히 있는 시간을 처음부터.
+//  '바꾸는 중' 알아채기: 찍은 뒤 테두리가 없거나 찍은 자리에서 DISTURB(5%) 넘게 벗어난 프레임(손이 가림·종이를 드는 중)이
+//  DISTURB_N 번 이상, DISTURB_MS 넘게 이어지면 다음 문서로 봄. 중간에 테두리가 잠깐 잡혀도(예전엔 '사라짐' 시간이 처음부터) 이어서 셈.
+//  찍은 자리 그대로 DISTURB_CLEAN_MS 동안 보이면 그때까지 센 것은 버림 (같은 종이의 깜빡임으로 다시 찍지 않게).
+//  종이 더미에서 위 장만 걷어내면 아래 장이 같은 자리에 있어 예전엔 '다음 문서로 바꿔 주세요'에서 멈췄음.
+var STEADY_MS = 700, STEADY_TOL = 0.025, FLICKER_MS = 300, GONE_MS = 350, MOVED = 0.12, COOLDOWN_MS = 900, GAP_MS = 400;
+// 값은 모의시험(바꾸는 방식 6가지 × 분석 간격 2가지 × 튐 2가지 × 5회, 조합 36개)으로 고름:
+//  예전 대비 막힘 37.8%→2.9%, 같은 종이 또 찍음(튐 2%) 21→2회, 바꾼 뒤 찍히기까지 2.1→1.0초
+var DISTURB = 0.04, DISTURB_N = 2, DISTURB_MS = 150, DISTURB_CLEAN_MS = 300;
 function AutoShot() {
   this.state = 'SEARCHING'; this.shotTaken = false; this.nextSeen = true; this.lastShotAt = -COOLDOWN_MS;
-  this.lastShotQuad = null; this.steadyQuad = null; this.steadySince = 0; this.missingSince = 0;
+  this.lastShotQuad = null; this.steadyQuad = null; this.steadySince = 0; this.missingSince = 0; this.lastFrameAt = 0;
+  this.disFirst = 0; this.disN = 0; this.cleanSince = 0;
 }
-AutoShot.prototype.canShoot = function (now) { return this.nextSeen && now - this.lastShotAt >= COOLDOWN_MS; };
+/** 다음 문서를 기다리는 동안 프레임마다: 바꾸는 중인지 셈 */
+AutoShot.prototype.watchSwap = function (q, now) {
+  var dis = !q || (this.lastShotQuad && this.dist(this.lastShotQuad, q) > DISTURB);
+  if (dis) {
+    if (!this.disFirst) { this.disFirst = now; this.disN = 0; }
+    this.disN++; this.cleanSince = 0;
+    if (this.disN >= DISTURB_N && now - this.disFirst >= DISTURB_MS) this.nextSeen = true;
+  } else if (this.disFirst) {
+    if (!this.cleanSince) this.cleanSince = now;
+    if (now - this.cleanSince >= DISTURB_CLEAN_MS) { this.disFirst = 0; this.disN = 0; this.cleanSince = 0; }
+  }
+};
+AutoShot.prototype.waitingNext = function () { return this.shotTaken && !this.nextSeen; };
 AutoShot.prototype.dist = function (a, b) { var s = 0; for (var i = 0; i < 4; i++) s += Math.hypot(a[i].x - b[i].x, a[i].y - b[i].y); return s / 4; };
-AutoShot.prototype.onFrame = function (q, now) {
+AutoShot.prototype.onFrame = function (q, now, canFire) {
+  // 분석이 끊긴 동안은 모름 → 가만히·사라짐·바꾸는 중 셈을 모두 처음부터 (Codex)
+  if (this.lastFrameAt && now - this.lastFrameAt > GAP_MS) { this.steadyQuad = null; this.missingSince = 0; this.disFirst = 0; this.disN = 0; this.cleanSince = 0; }
+  this.lastFrameAt = now;
+  if (this.waitingNext()) this.watchSwap(q, now);
   if (!q) {
     if (this.missingSince === 0) this.missingSince = now;
     var gone = now - this.missingSince;
     if (this.shotTaken && gone >= GONE_MS) this.nextSeen = true;
     if (gone > FLICKER_MS) this.steadyQuad = null;
-    this.state = this.canShoot(now) ? 'SEARCHING' : 'WAIT_NEXT';
+    this.state = this.waitingNext() ? 'WAIT_NEXT' : 'SEARCHING';
     return false;
   }
   this.missingSince = 0;
-  if (this.shotTaken && !this.nextSeen) {
-    if (!this.lastShotQuad) this.lastShotQuad = q;
-    else if (this.dist(this.lastShotQuad, q) > MOVED) this.nextSeen = true;
-  }
-  if (!this.canShoot(now)) { this.steadyQuad = null; this.state = 'WAIT_NEXT'; return false; }
+  // 수동으로 찍을 때 테두리가 없었으면 지금 것을 기준으로. 다른 자리로 옮긴 것도 watchSwap 이 '벗어난 프레임'으로 셈
+  // (예전엔 MOVED 넘는 프레임 하나로 바로 다음 문서 → 안쪽 표로 한 번 튀면 같은 종이를 또 찍었음)
+  if (this.waitingNext() && !this.lastShotQuad) this.lastShotQuad = q;
+  if (this.waitingNext()) { this.steadyQuad = null; this.state = 'WAIT_NEXT'; return false; }
   if (!this.steadyQuad || this.dist(this.steadyQuad, q) > STEADY_TOL) {
     this.steadyQuad = q; this.steadySince = now; this.state = 'HOLDING'; return false;
   }
   this.state = 'HOLDING';
-  if (now - this.steadySince >= STEADY_MS) { this.markShot(q, now); return true; }
+  if (canFire !== false && now - this.steadySince >= STEADY_MS && now - this.lastShotAt >= COOLDOWN_MS) { this.markShot(q, now); return true; }
   return false;
 };
 AutoShot.prototype.markShot = function (q, now) {
   this.shotTaken = true; this.nextSeen = false; this.lastShotAt = now; this.lastShotQuad = q;
   this.steadyQuad = null; this.missingSince = 0; this.state = 'WAIT_NEXT';
+  this.disFirst = 0; this.disN = 0; this.cleanSince = 0;
 };
+/** 찍기가 실패함(사진을 못 받음·처리 실패): 같은 종이를 다시 찍을 수 있게 (Codex) */
+AutoShot.prototype.failShot = function () { this.nextSeen = true; this.steadyQuad = null; this.disFirst = 0; this.disN = 0; this.cleanSince = 0; };
 AutoShot.prototype.resetSteady = function () { this.steadyQuad = null; this.missingSince = 0; };
 
 // ------------------------------------------------------------------ 화면에 그리는 테두리 안정화 (안드로이드 QuadStab 과 같음, Claude + Codex)
@@ -1344,10 +1518,12 @@ function analyze(now) {
   try { q = findDoc(src); } finally { src.delete(); }
   var took = Math.round(performance.now() - t0);
   var norm = q ? q.map(function (p) { return { x: p.x / d.w, y: p.y / d.h }; }) : null;
-  diag = (norm ? '테두리 찾음 (' + took + 'ms)' : '테두리 못 찾음 (' + took + 'ms)') + ' · 영상 ' + vw + 'x' + vh + (lastStill ? ' · 사진 ' + lastStill : '');
+  diag = (norm ? '테두리 찾음 (' + took + 'ms)' : '테두리 못 찾음 (' + took + 'ms)') + ' · 영상 ' + vw + 'x' + vh + (lastStill ? ' · 사진 ' + lastStill : '') +
+    (procOk() ? (procLastMs ? ' · 보정 ' + (procLastMs / 1000).toFixed(1) + '초' : '') : procDead ? ' · 화면 보정(' + procWhy + ')' : ' · 보정 준비 중');
   lastQuad = norm;
   var shown = stab.update(norm, now);
-  var shoot = autoOn && busy < 4 && shot.onFrame(norm, now);
+  // 판단은 항상 (밀려 있어도 종이 바꾼 걸 알아채게), 찍기는 자동 촬영이고 처리 대기가 3장 미만일 때만 (앱과 같음)
+  var shoot = shot.onFrame(norm, now, autoOn && busy < AUTO_MAX_BUSY && !stillBusy) && autoOn;
   var steady = autoOn && shot.state === 'HOLDING' && !!norm;
   drawOverlay(shown, vw / vh, steady);
   if (shoot) takeShot();
@@ -1376,21 +1552,28 @@ function takeShot() {
   var d = fit(vw, vh, LONG_SIDE);
   var c = document.createElement('canvas'); c.width = d.w; c.height = d.h;
   c.getContext('2d').drawImage(video, 0, 0, d.w, d.h);
-  shots++; busy++; showCount(); shutterFx();
-  $('flash').style.opacity = '0.7'; setTimeout(function () { $('flash').style.opacity = '0'; }, 120);
-  var takenAt = Date.now();
+  shots++; busy++; showCount();
+  var takenAt = Date.now(), cc = null;
   var hint = lastQuad ? { q: lastQuad.map(function (p) { return { x: p.x, y: p.y }; }), aspect: vw / vh } : null;
-  // 화면이 멈추지 않게 잠깐 뒤에 처리. 사진 기능(아이폰 iOS 18.4~)이 되면 영상 대신 고화질 사진을 씀
-  setTimeout(function () {
-    grabStill(c).then(function (cc) { return processShot(cc, hint); }).then(function (r) {
-      var it = addItem(r, takenAt); camItems.push(it);
-      $('last').src = it.url; $('last').hidden = false;
-      showPop(it.url);
-      if (setting('instant')) enqueue([it]);
-    }).catch(function (e) { console.error(e); })
-      .finally(function () { busy--; showCount(); });
-  }, 30);
+  // 사진 기능(아이폰 iOS 18.4~)이 되면 영상 대신 고화질 사진을 씀. 찰칵 소리·번쩍임은 사진을 실제로 받은 뒤에
+  // (사진을 받는 동안 종이를 바꾸면 다음 종이가 찍히므로, 소리가 나면 바꿔도 된다는 신호)
+  grabStill(c).then(function (x) {
+    cc = x; shutterFx();
+    $('flash').style.opacity = '0.7'; setTimeout(function () { $('flash').style.opacity = '0'; }, 120);
+    return processShot(cc, hint);
+  }).then(function (r) {
+    var it = addItem(r, takenAt); camItems.push(it);
+    $('last').src = it.url; $('last').hidden = false;
+    showPop(it.url);
+    if (setting('instant')) enqueue([it]);
+  }).catch(function (e) { console.error(e); shots--; shot.failShot(); noteFor('사진 처리에 실패했습니다. 다시 찍어 주세요', 2500); })
+    .finally(function () {
+      busy--; showCount();
+      freeCanvas(c); if (cc !== c) freeCanvas(cc); // 큰 캔버스 메모리 바로 돌려줌
+    });
 }
+var AUTO_MAX_BUSY = 3, MANUAL_MAX_BUSY = 5, noteText = '', noteUntil = 0;
+function noteFor(t, ms) { noteText = t; noteUntil = performance.now() + ms; showHint(); }
 
 // 찍은 사진의 보정 결과를 화면 가운데에 0.7초 보여 준 뒤 썸네일 쪽으로 줄어들며 사라짐 (누르면 바로 닫힘)
 var popT1 = 0, popT2 = 0;
@@ -1418,6 +1601,7 @@ function showHint() {
   else if (shots > 0 && shot.state === 'WAIT_NEXT') main = shots + '장 찍음 · 다음 문서로 바꿔 주세요';
   else if (shot.state === 'HOLDING' && lastQuad) main = '그대로 잠깐 들고 계세요…';
   else main = '종이 네 귀퉁이 바깥이 조금 보이게 비춰 주세요';
+  if (performance.now() < noteUntil) main = noteText;
   $('hint').textContent = main; $('diag').textContent = diag;
   $('auto').textContent = autoOn ? '자동 촬영' : '수동 촬영'; $('auto').className = 'pill' + (autoOn ? ' on' : '');
 }
@@ -1491,6 +1675,7 @@ function grabStill(fallback) {
       if (d.w === c.width) return c;
       var o = document.createElement('canvas'); o.width = d.w; o.height = d.h;
       var g = o.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(c, 0, 0, d.w, d.h);
+      freeCanvas(c);
       return o;
     });
   }).catch(function (e) {
@@ -1581,7 +1766,12 @@ function finishCamera() {
 $('done').onclick = finishCamera;
 $('lastbox').onclick = function () { if (shots) finishCamera(); };
 $('cclose').onclick = closeCamera;
-$('shutter').onclick = function () { shot.markShot(lastQuad, performance.now()); takeShot(); showHint(); };
+$('shutter').onclick = function () {
+  // 앞 사진이 너무 많이 밀려 있으면(5장) 메모리가 넘치지 않게 잠깐 거절 (앱과 같음)
+  if (busy >= MANUAL_MAX_BUSY) { noteFor('앞 사진 정리 중… 잠시 후 찍어 주세요', 1500); return; }
+  if (stillBusy) return; // 앞 사진(고화질)을 아직 받는 중 → 순서가 뒤바뀌지 않게 (Codex)
+  shot.markShot(lastQuad, performance.now()); takeShot(); showHint();
+};
 $('auto').onclick = function () { autoOn = !autoOn; shot.resetSteady(); showHint(); };
 document.addEventListener('visibilitychange', function () { if (document.hidden && stream) closeCamera(); });
 
@@ -1645,6 +1835,7 @@ function newId() { lastId = Math.max(Date.now(), lastId + 1); return lastId; }
 function addItem(r, takenAt) {
   var it = { id: newId(), at: takenAt, insp: inspDay, orig: r.orig, quad: r.quad, blob: r.blob, filter: r.filter, rot: r.rot || 0, url: URL.createObjectURL(r.blob), status: 'wait', note: '', want: false };
   it.name = nameFor(it);
+  if (r.pdf) { it.pdf = r.pdf; it.pdfOf = r.blob; } // 워커가 미리 만든 PDF (보정본이 바뀌면 안 씀)
   items.push(it); dbPut(it); render();
   return it;
 }
@@ -1775,7 +1966,7 @@ function sendOne(it) {
     if (gen === sendGen || (r && r.ok)) return false;
     it.status = 'wait'; it.want = false; it.note = '전송 취소함'; dbPut(it); return true;
   }
-  return blobToPdf(it.blob).then(b64)
+  return (it.pdf && it.pdfOf === it.blob ? Promise.resolve(it.pdf) : blobToPdf(it.blob)).then(b64)
     // later 없이 보냄 → 서버가 받은 요청 안에서 바로 분류까지 함. 도중에 화면이 꺼져 답을 못 받아도 서버는 끝까지 처리하고,
     // 다시 보내면 같은 이름이라 '이미 받음'으로 끝남
     .then(function (data) { if (gen !== sendGen) throw new Error('전송 취소'); return post({ token: KEY, name: it.name.replace(/\.(jpe?g|png)$/i, '.pdf'), data: data }); })
@@ -1954,7 +2145,7 @@ function remake(it, patch) {
     var q = patch.quad !== undefined ? patch.quad : it.quad;
     return renderOut(c, q, f, r).then(function (blob) {
       URL.revokeObjectURL(it.url);
-      it.blob = blob; it.filter = f; it.rot = r; it.quad = q; it.url = URL.createObjectURL(blob);
+      it.blob = blob; it.filter = f; it.rot = r; it.quad = q; it.url = URL.createObjectURL(blob); it.pdf = it.pdfOf = null;
       if (it.status === 'bad' && it.fatal) { it.status = 'wait'; it.note = ''; }
       if (patch.quad !== undefined || patch.rot !== undefined) fthumb.id = 0;
       dbPut(it); render(); refreshSlide(it);
@@ -2078,7 +2269,7 @@ $('aok').onclick = function () {
   setTimeout(function () {
     renderOut(src, full ? null : q, filterOf(it), it.rot || 0).then(function (blob) {
       URL.revokeObjectURL(it.url); fthumb.id = 0;
-      it.blob = blob; it.quad = full ? null : q; it.url = URL.createObjectURL(blob);
+      it.blob = blob; it.quad = full ? null : q; it.url = URL.createObjectURL(blob); it.pdf = it.pdfOf = null;
       if (it.status === 'bad' && it.fatal) { it.status = 'wait'; it.note = ''; }
       dbPut(it); render(); closeAdjust(); refreshSlide(it);
     }).finally(function () { $('aok').disabled = false; $('aok').textContent = '적용'; });
