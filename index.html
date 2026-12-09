@@ -347,22 +347,29 @@ function coeffs(n,m,cubic) {
  }
  return {starts:starts, counts:counts, co:co, size:size};
 }
+/* v0.37 속도: 같은 정수 계산(더하는 값·자르는 방식 동일)을 메모리를 차례로 읽는 순서로. 세로 단계는 줄 단위로 더함.
+   예전 코드와 결과가 1바이트까지 같음을 여러 크기·무작위 입력으로 확인 */
 function resize(src,w,h,nw,nh,cubic) {
- var c, tmp=src, out, x,y,k,s,base,offset;
+ var c, tmp=src, out, x,y,k,s,base,offset,cnt,st,cn,co,sz,rb,ob,acc,wk;
  if(w!==nw) {
-  c=coeffs(w,nw,cubic); tmp=new Uint8Array(nw*h);
-  for(y=0;y<h;y++) for(x=0;x<nw;x++) {
-   s=2097152; base=y*w+c.starts[x]; offset=x*c.size;
-   for(k=0;k<c.counts[x];k++) s+=src[base+k]*c.co[offset+k];
-   tmp[y*nw+x]=Math.max(0,Math.min(255,s>>22));
+  c=coeffs(w,nw,cubic); tmp=new Uint8Array(nw*h); st=c.starts; cn=c.counts; co=c.co; sz=c.size;
+  for(y=0;y<h;y++) {
+   rb=y*w; ob=y*nw;
+   for(x=0;x<nw;x++) {
+    s=2097152; base=rb+st[x]; offset=x*sz; cnt=cn[x];
+    for(k=0;k<cnt;k++) s+=src[base+k]*co[offset+k];
+    s=s>>22; tmp[ob+x]=s<0?0:(s>255?255:s);
+   }
   }
  }
  if(h===nh) return new Uint8Array(tmp);
- c=coeffs(h,nh,cubic); out=new Uint8Array(nw*nh);
- for(y=0;y<nh;y++) for(x=0;x<nw;x++) {
-  s=2097152; base=c.starts[y]*nw+x; offset=y*c.size;
-  for(k=0;k<c.counts[y];k++) s+=tmp[base+k*nw]*c.co[offset+k];
-  out[y*nw+x]=Math.max(0,Math.min(255,s>>22));
+ c=coeffs(h,nh,cubic); out=new Uint8Array(nw*nh); st=c.starts; cn=c.counts; co=c.co; sz=c.size;
+ acc=new Float64Array(nw);
+ for(y=0;y<nh;y++) {
+  acc.fill(2097152); offset=y*sz; cnt=cn[y];
+  for(k=0;k<cnt;k++) { wk=co[offset+k]; rb=(st[y]+k)*nw; for(x=0;x<nw;x++) acc[x]+=tmp[rb+x]*wk; }
+  ob=y*nw;
+  for(x=0;x<nw;x++) { s=acc[x]>>22; out[ob+x]=s<0?0:(s>255?255:s); }
  }
  return out;
 }
@@ -436,7 +443,7 @@ var A4_W = 2100, A4_H = 2970, DETECT_WORK = 1280; // 결과: A4 254dpi (음영�
 function $(id) { return document.getElementById(id); }
 
 // ------------------------------------------------------------------ 버전 표시 (안드로이드 앱과 번호를 같이 올림)
-var WEB_VER = '0.36';
+var WEB_VER = '0.37';
 var verLatest = null, verCheckedAt = 0;
 function showVer(state) {
   var b = $('ver'); if (!b) return;
@@ -870,6 +877,7 @@ function enhanceDoc(img, mode) {
     for (i = 0; i < n; i++) g[i] = (src[i * 3] * 19595 + src[i * 3 + 1] * 38470 + src[i * 3 + 2] * 7471 + 0x8000) >> 16;
     var o = correctV2Gray(g, img.cols, img.rows), out = new cv.Mat(img.rows, img.cols, cv.CV_8UC3), d = out.data;
     for (i = 0; i < n; i++) d[i * 3] = d[i * 3 + 1] = d[i * 3 + 2] = o[i];
+    out.v2gray = o; // PDF 는 이 회색 값을 그대로 씀 (캔버스를 다시 읽고 회색인지 검사하지 않아도 됨, v0.37)
     return out;
   }
   var rgba = new cv.Mat(), o = null;
@@ -1102,7 +1110,8 @@ function makeDoc(canvas, q, mode, rot) {
       if (r < 1) { var rs = new cv.Mat(); cv.resize(img, rs, new cv.Size(0, 0), r, r, cv.INTER_AREA); img.delete(); img = rs; }
     }
     var flat = enhanceDoc(img, mode || settingStr('filter')); img.delete(); img = null;
-    var outC = matToCanvas(flat); flat.delete();
+    var outC = matToCanvas(flat), g2 = flat.v2gray; flat.delete();
+    if (g2 && g2.length === outC.width * outC.height) outC.v2gray = g2; // 돌리면 rotCanvas 가 새 캔버스라 안 따라감
     return rotCanvas(outC, rot);
   } catch (e) {
     console.error(e);
@@ -1148,7 +1157,7 @@ function origBlob(c) {
   return toBlob(c, ORIG_QUALITY);
 }
 /** 큰 임시 캔버스 메모리를 바로 돌려줌 (아이폰 사파리는 캔버스 메모리 한도가 작음) */
-function freeCanvas(c) { if (c) { c.width = 1; c.height = 1; } }
+function freeCanvas(c) { if (c) { c.width = 1; c.height = 1; c.v2gray = null; } }
 /** 찍은 사진(캔버스) 한 장 처리: 모서리 찾기 → 원본 JPEG + 보정본(음영완화는 PNG, 나머지 JPEG). 화면·워커 같은 코드 */
 function shotCore(canvas, hint, mode) {
   var q = null;
@@ -1214,6 +1223,11 @@ function zlibBytes(u8) {
 }
 /** 캔버스 픽셀(무손실) → PDF 그림 (회색이면 1채널) */
 function canvasPdfImg(c) {
+  // 음영완화 결과는 이미 회색 값 배열이 있음 → 그대로 압축 (캔버스 픽셀과 같은 값, 결과 PDF 바이트도 같음)
+  if (c.v2gray && c.v2gray.length === c.width * c.height) {
+    var g = c.v2gray, w0 = c.width, h0 = c.height;
+    return zlibBytes(g).then(function (z) { return { w: w0, h: h0, comps: 1, filter: 'FlateDecode', data: z }; });
+  }
   var d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data, n = c.width * c.height, gray = true, i;
   for (i = 0; i < n && gray; i++) if (d[i * 4] !== d[i * 4 + 1] || d[i * 4] !== d[i * 4 + 2]) gray = false;
   var raw = new Uint8Array(n * (gray ? 1 : 3));
