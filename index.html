@@ -436,7 +436,7 @@ var A4_W = 2100, A4_H = 2970, DETECT_WORK = 1280; // 결과: A4 254dpi (음영�
 function $(id) { return document.getElementById(id); }
 
 // ------------------------------------------------------------------ 버전 표시 (안드로이드 앱과 번호를 같이 올림)
-var WEB_VER = '0.35';
+var WEB_VER = '0.36';
 var verLatest = null, verCheckedAt = 0;
 function showVer(state) {
   var b = $('ver'); if (!b) return;
@@ -1522,8 +1522,8 @@ function analyze(now) {
     (procOk() ? (procLastMs ? ' · 보정 ' + (procLastMs / 1000).toFixed(1) + '초' : '') : procDead ? ' · 화면 보정(' + procWhy + ')' : ' · 보정 준비 중');
   lastQuad = norm;
   var shown = stab.update(norm, now);
-  // 판단은 항상 (밀려 있어도 종이 바꾼 걸 알아채게), 찍기는 자동 촬영이고 처리 대기가 3장 미만일 때만 (앱과 같음)
-  var shoot = shot.onFrame(norm, now, autoOn && busy < AUTO_MAX_BUSY && !stillBusy) && autoOn;
+  // 판단은 항상 (밀려 있어도 종이 바꾼 걸 알아채게), 찍기는 자동 촬영이고 처리 대기가 4장 미만일 때만 (v0.34 와 같은 한도)
+  var shoot = shot.onFrame(norm, now, autoOn && busy < AUTO_MAX_BUSY) && autoOn;
   var steady = autoOn && shot.state === 'HOLDING' && !!norm;
   drawOverlay(shown, vw / vh, steady);
   if (shoot) takeShot();
@@ -1552,14 +1552,13 @@ function takeShot() {
   var d = fit(vw, vh, LONG_SIDE);
   var c = document.createElement('canvas'); c.width = d.w; c.height = d.h;
   c.getContext('2d').drawImage(video, 0, 0, d.w, d.h);
-  shots++; busy++; showCount();
+  shots++; busy++; showCount(); shutterFx(); // 찰칵·번쩍임은 누른 즉시 (예전과 같음, 기다림 없음)
+  $('flash').style.opacity = '0.7'; setTimeout(function () { $('flash').style.opacity = '0'; }, 120);
   var takenAt = Date.now(), cc = null;
   var hint = lastQuad ? { q: lastQuad.map(function (p) { return { x: p.x, y: p.y }; }), aspect: vw / vh } : null;
-  // 사진 기능(아이폰 iOS 18.4~)이 되면 영상 대신 고화질 사진을 씀. 찰칵 소리·번쩍임은 사진을 실제로 받은 뒤에
-  // (사진을 받는 동안 종이를 바꾸면 다음 종이가 찍히므로, 소리가 나면 바꿔도 된다는 신호)
+  // 사진 기능(아이폰 iOS 18.4~)이 되면 영상 대신 고화질 사진을 씀 (받는 중에 또 찍으면 그 장은 영상 화면으로 — 막지 않음)
   grabStill(c).then(function (x) {
-    cc = x; shutterFx();
-    $('flash').style.opacity = '0.7'; setTimeout(function () { $('flash').style.opacity = '0'; }, 120);
+    cc = x;
     return processShot(cc, hint);
   }).then(function (r) {
     var it = addItem(r, takenAt); camItems.push(it);
@@ -1572,7 +1571,8 @@ function takeShot() {
       freeCanvas(c); if (cc !== c) freeCanvas(cc); // 큰 캔버스 메모리 바로 돌려줌
     });
 }
-var AUTO_MAX_BUSY = 3, MANUAL_MAX_BUSY = 5, noteText = '', noteUntil = 0;
+// 기다림을 새로 만들지 않음 (v0.36): 자동 한도는 예전 그대로 4장, 수동은 한도 없음(예전과 같음)
+var AUTO_MAX_BUSY = 4, noteText = '', noteUntil = 0;
 function noteFor(t, ms) { noteText = t; noteUntil = performance.now() + ms; showHint(); }
 
 // 찍은 사진의 보정 결과를 화면 가운데에 0.7초 보여 준 뒤 썸네일 쪽으로 줄어들며 사라짐 (누르면 바로 닫힘)
@@ -1767,9 +1767,6 @@ $('done').onclick = finishCamera;
 $('lastbox').onclick = function () { if (shots) finishCamera(); };
 $('cclose').onclick = closeCamera;
 $('shutter').onclick = function () {
-  // 앞 사진이 너무 많이 밀려 있으면(5장) 메모리가 넘치지 않게 잠깐 거절 (앱과 같음)
-  if (busy >= MANUAL_MAX_BUSY) { noteFor('앞 사진 정리 중… 잠시 후 찍어 주세요', 1500); return; }
-  if (stillBusy) return; // 앞 사진(고화질)을 아직 받는 중 → 순서가 뒤바뀌지 않게 (Codex)
   shot.markShot(lastQuad, performance.now()); takeShot(); showHint();
 };
 $('auto').onclick = function () { autoOn = !autoOn; shot.resetSteady(); showHint(); };
