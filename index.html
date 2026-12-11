@@ -443,7 +443,7 @@ var A4_W = 2100, A4_H = 2970, DETECT_WORK = 1280; // 결과: A4 254dpi (음영�
 function $(id) { return document.getElementById(id); }
 
 // ------------------------------------------------------------------ 버전 표시 (안드로이드 앱과 번호를 같이 올림)
-var WEB_VER = '0.37';
+var WEB_VER = '0.38';
 var verLatest = null, verCheckedAt = 0;
 function showVer(state) {
   var b = $('ver'); if (!b) return;
@@ -672,6 +672,10 @@ function pickInner(gray, valid, k) {
       var c = valid[i];
       if (c === best || c.area < best.area * 0.2 || c.area > best.area * 0.92) continue;
       if (!c.q.every(function (p) { return inPoly(best.q, p); })) continue;
+      // v0.38: 안쪽 사각형의 네 변 모두 바로 안이 바깥보다 밝아야 '매트 위의 종이' (아래쪽 빈칸처럼 종이 안의
+      // 밝은 부분을 종이로 착각해 표 선에서 자르던 것 막음. 합성 시험 틀림 10→6, 매트 위 종이 7→3)
+      var sdi = sideContrast(gray.data, c.q, gray.cols, gray.rows);
+      if (!sdi || Math.min.apply(null, sdi) < SIDE_MIN) continue;
       var mi = polyMask(gray, c.q, k), mo = polyMask(gray, best.q, k);
       cv.subtract(mo, mi, mo); // 큰 사각형에서 안쪽을 뺀 둘레
       var a = hist(gray.data, mi.data), b = hist(gray.data, mo.data);
@@ -703,9 +707,16 @@ function score(gray, q, total, eb, W, H, k) {
     if (sign === 0) sign = Math.sign(cr); else if (Math.sign(cr) !== sign) return -1;
     area += a.x * b.y - b.x * a.y;
   }
-  // 꼭짓점이 화면 가장자리(2%)에 닿으면 종이 끝이 화면 밖일 수 있음 → 자르지 않음 (안쪽 표 선을 고르지 않게)
-  var mx = W * 0.02, my = H * 0.02;
-  if (o.some(function (p) { return p.x <= mx || p.x >= W - 1 - mx || p.y <= my || p.y >= H - 1 - my; })) return -1;
+  // 종이 끝이 화면 밖이면 자르지 않음 (안쪽 표 선을 고르지 않게). v0.38: 꼭짓점이 화면 테두리에 닿았거나(0.3%)
+  // 한 변 전체가 테두리에 붙은(2%) 경우만 버림. 예전엔 꼭짓점이 2% 안쪽에만 와도 버려서, 화면을 꽉 채워 찍으면
+  // 진짜 종이가 빠지고 종이 가운데를 가로지르는 후보가 뽑혔음 (12.10 실패 사례, 합성 시험 못찾음 12→6)
+  var cx = W * 0.003, cy = H * 0.003, sx = W * 0.02, sy = H * 0.02; // 가로는 W, 세로는 H 기준 (Codex)
+  if (o.some(function (p) { return p.x <= cx || p.x >= W - 1 - cx || p.y <= cy || p.y >= H - 1 - cy; })) return -1;
+  for (i = 0; i < 4; i++) {
+    var e1 = o[i], e2 = o[(i + 1) % 4];
+    if ((e1.x <= sx && e2.x <= sx) || (e1.x >= W - 1 - sx && e2.x >= W - 1 - sx) ||
+        (e1.y <= sy && e2.y <= sy) || (e1.y >= H - 1 - sy && e2.y >= H - 1 - sy)) return -1;
+  }
   var ratio = Math.abs(area) / 2 / total;
   if (ratio < 0.12) return -1;
   // 각 60~120도
@@ -740,11 +751,19 @@ function score(gray, q, total, eb, W, H, k) {
   if (bright < 3) return -1;
   var minSide = Math.min.apply(null, sides);
   if (minSide < -15 && (minSide < -40 || sides.filter(function(v) {return v >= 25;}).length < 3 || worst < 0.6 || mean < 0.82)) return -1;
+  // v0.38: 약한 변을 봐줄 때는 직사각형 모양(마주 보는 변이 12° 이내로 평행)일 때만 — 한 변이 종이 가운데를
+  // 비스듬히 가로지르는 후보를 버림
+  if (minSide < SIDE_MIN && Math.max(oppAngle(o[0], o[1], o[3], o[2]), oppAngle(o[1], o[2], o[0], o[3])) > 12) return -1;
   if (ringContrast(gray, o, k) < 12) return -1;
   return ratio * mean;
 }
 
 var SIDE_MIN = 10;
+/** 두 변(a→b, c→d)의 방향 차이(도, 0~90) */
+function oppAngle(a, b, c, d) {
+  var u = Math.atan2(b.y - a.y, b.x - a.x), v = Math.atan2(d.y - c.y, d.x - c.x), t = Math.abs(u - v) % Math.PI;
+  return Math.min(t, Math.PI - t) * 180 / Math.PI;
+}
 /** 네 변 각각의 '바로 안쪽 - 바로 바깥' 밝기 차이(중앙값) 배열. 바깥을 못 보면 null */
 function sideContrast(g, o, W, H) {
   var cx = (o[0].x + o[1].x + o[2].x + o[3].x) / 4, cy = (o[0].y + o[1].y + o[2].y + o[3].y) / 4;
