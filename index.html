@@ -443,7 +443,7 @@ var A4_W = 2100, A4_H = 2970, DETECT_WORK = 1280; // 결과: A4 254dpi (음영�
 function $(id) { return document.getElementById(id); }
 
 // ------------------------------------------------------------------ 버전 표시 (안드로이드 앱과 번호를 같이 올림)
-var WEB_VER = '0.38';
+var WEB_VER = '0.39';
 var verLatest = null, verCheckedAt = 0;
 function showVer(state) {
   var b = $('ver'); if (!b) return;
@@ -1144,7 +1144,7 @@ function renderOut(canvas, q, mode, rot) {
   if (!cvReady) return toBlob(rotCanvas(canvas, rot));
   // 음영완화는 무손실 PNG (미리보기와 PDF 가 같은 픽셀), 다른 필터는 JPEG (PDF 에 바이트 그대로 넣음)
   var m = mode || settingStr('filter');
-  return toBlob(makeDoc(canvas, q, m, rot), null, m === 'v2' ? 'image/png' : null);
+  return outBlob(makeDoc(canvas, q, m, rot), m);
 }
 
 /** 찍은 사진 → { orig: 원본 JPEG, quad: 찾은 모서리, blob: 보정본, pdf: 보낼 PDF } (모서리 조정 때 원본에서 다시 만듦)
@@ -1176,7 +1176,36 @@ function origBlob(c) {
   return toBlob(c, ORIG_QUALITY);
 }
 /** 큰 임시 캔버스 메모리를 바로 돌려줌 (아이폰 사파리는 캔버스 메모리 한도가 작음) */
-function freeCanvas(c) { if (c) { c.width = 1; c.height = 1; c.v2gray = null; } }
+function freeCanvas(c) { if (c) { c.width = 1; c.height = 1; c.v2gray = null; c.v2z = null; } }
+// v0.39 압축 한 번: 음영완화 회색 값을 한 번만 zlib 압축해 PNG(IDAT)와 PDF(FlateDecode + Predictor 15)에 같이 씀.
+// 예전엔 캔버스 PNG 인코딩 한 번 + PDF 용 zlib 한 번 = 두 번. 픽셀은 같음 (Claude + Codex)
+var CRC_T = null;
+function crc32(u8) {
+  if (!CRC_T) { CRC_T = new Uint32Array(256); for (var n = 0; n < 256; n++) { var c = n; for (var k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; CRC_T[n] = c >>> 0; } }
+  var crc = 0xFFFFFFFF; for (var i = 0; i < u8.length; i++) crc = CRC_T[(crc ^ u8[i]) & 255] ^ (crc >>> 8);
+  return (crc ^ 0xFFFFFFFF) >>> 0;
+}
+function pngChunk(type, data) {
+  var b = new Uint8Array(12 + data.length), dv = new DataView(b.buffer);
+  dv.setUint32(0, data.length); for (var i = 0; i < 4; i++) b[4 + i] = type.charCodeAt(i);
+  b.set(data, 8); dv.setUint32(8 + data.length, crc32(b.subarray(4, 8 + data.length)));
+  return b;
+}
+/** 캔버스의 회색 값(v2gray) → 8bit 회색 PNG Blob. 압축한 데이터는 c.v2z 에 남겨 PDF 가 그대로 씀 */
+function grayPng(c) {
+  var g = c.v2gray, w = c.width, h = c.height, raw = new Uint8Array((w + 1) * h); // 행마다 필터 0(없음) + 픽셀
+  for (var y = 0; y < h; y++) raw.set(g.subarray(y * w, (y + 1) * w), y * (w + 1) + 1);
+  return zlibBytes(raw).then(function (z) {
+    c.v2z = z;
+    var ih = new Uint8Array(13), dv = new DataView(ih.buffer); dv.setUint32(0, w); dv.setUint32(4, h); ih[8] = 8; // 8bit, 색 0(회색), 압축·필터·인터레이스 0
+    return new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk('IHDR', ih), pngChunk('IDAT', z), pngChunk('IEND', new Uint8Array(0))], { type: 'image/png' });
+  });
+}
+/** 보정본 Blob: 음영완화는 회색 PNG(압축 한 번), 회색 값이 없으면 캔버스 PNG, 다른 필터는 JPEG */
+function outBlob(c, mode) {
+  if (mode === 'v2' && c.v2gray && c.v2gray.length === c.width * c.height && self.CompressionStream) return grayPng(c);
+  return toBlob(c, null, mode === 'v2' ? 'image/png' : null);
+}
 /** 찍은 사진(캔버스) 한 장 처리: 모서리 찾기 → 원본 JPEG + 보정본(음영완화는 PNG, 나머지 JPEG). 화면·워커 같은 코드 */
 function shotCore(canvas, hint, mode) {
   var q = null;
@@ -1185,7 +1214,7 @@ function shotCore(canvas, hint, mode) {
   if (!q && hint && Math.abs(hint.aspect - canvas.width / canvas.height) < 0.02 &&
       docShapeOk(hint.q.map(function (p) { return { x: p.x * canvas.width, y: p.y * canvas.height }; }))) q = hint.q;
   var out = makeDoc(canvas, q, mode, 0);
-  return Promise.all([origBlob(canvas), toBlob(out, null, mode === 'v2' ? 'image/png' : null)]).then(function (r) {
+  return Promise.all([origBlob(canvas), outBlob(out, mode)]).then(function (r) {
     return { orig: r[0], quad: q, blob: r[1], filter: mode, out: out };
   });
 }
@@ -1224,7 +1253,9 @@ function buildPdf(img) {
   obj(2); add('<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n');
   obj(3); add('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ' + pdfNum(pw) + ' ' + pdfNum(ph) + '] /Resources << /XObject << /Im0 4 0 R >> >> /Contents 5 0 R >>\nendobj\n');
   obj(4); add('<< /Type /XObject /Subtype /Image /Width ' + img.w + ' /Height ' + img.h + ' /ColorSpace ' + (img.comps === 1 ? '/DeviceGray' : '/DeviceRGB') +
-    ' /BitsPerComponent 8 /Filter /' + img.filter + ' /Length ' + img.data.length + ' >>\nstream\n'); add(img.data); add('\nendstream\nendobj\n');
+    ' /BitsPerComponent 8 /Filter /' + img.filter +
+    (img.pred ? ' /DecodeParms << /Predictor 15 /Colors ' + img.comps + ' /BitsPerComponent 8 /Columns ' + img.w + ' >>' : '') + // PNG 행 필터가 붙은 데이터
+    ' /Length ' + img.data.length + ' >>\nstream\n'); add(img.data); add('\nendstream\nendobj\n');
   obj(5); add('<< /Length ' + content.length + ' >>\nstream\n' + content + '\nendstream\nendobj\n');
   var xref = len, x = 'xref\n0 6\n0000000000 65535 f \n';
   for (var n = 1; n <= 5; n++) x += ('0000000000' + offs[n]).slice(-10) + ' 00000 n \n';
@@ -1242,6 +1273,8 @@ function zlibBytes(u8) {
 }
 /** 캔버스 픽셀(무손실) → PDF 그림 (회색이면 1채널) */
 function canvasPdfImg(c) {
+  // v0.39: PNG 만들 때 압축한 데이터가 있으면 다시 압축하지 않고 그대로 (행 필터 포함 → Predictor 15)
+  if (c.v2z && c.v2gray && c.v2gray.length === c.width * c.height) return Promise.resolve({ w: c.width, h: c.height, comps: 1, filter: 'FlateDecode', data: c.v2z, pred: true });
   // 음영완화 결과는 이미 회색 값 배열이 있음 → 그대로 압축 (캔버스 픽셀과 같은 값, 결과 PDF 바이트도 같음)
   if (c.v2gray && c.v2gray.length === c.width * c.height) {
     var g = c.v2gray, w0 = c.width, h0 = c.height;
@@ -1262,8 +1295,32 @@ function pdfOf(blob, pngCanvas, decode) {
       var sz = jpegSize(u8);
       return { w: sz.w, h: sz.h, comps: sz.comps, filter: 'DCTDecode', data: u8 };
     }
+    if (pngCanvas && pngCanvas.v2z) return canvasPdfImg(pngCanvas);
+    var pi = pngIdat(u8); if (pi) return pi; // 회색/컬러 8bit PNG 는 풀지 않고 압축 데이터 그대로 (v0.39)
     return (pngCanvas ? Promise.resolve(pngCanvas) : decode(blob)).then(canvasPdfImg);
   }).then(function (img) { return new Blob([buildPdf(img)], { type: 'application/pdf' }); });
+}
+/** PNG 가 8bit 회색(0)·RGB(2), 인터레이스 없음, 팔레트·투명도 없음이면 IDAT 데이터를 이어 붙여 PDF 그림으로. 아니면 null (풀어서 처리) */
+function pngIdat(u8) {
+  var sig = [137, 80, 78, 71, 13, 10, 26, 10], i, p = 8, w = 0, h = 0, ct = -1, parts = [], len = 0, end = false;
+  if (u8.length < 33) return null;
+  for (i = 0; i < 8; i++) if (u8[i] !== sig[i]) return null;
+  var dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  while (p + 12 <= u8.length) {
+    var L = dv.getUint32(p), t = String.fromCharCode(u8[p + 4], u8[p + 5], u8[p + 6], u8[p + 7]);
+    if (p + 12 + L > u8.length) return null;
+    if (t === 'IHDR') { // 첫 청크·13바이트·한 번만, 8bit·압축0·필터0·인터레이스0 (Codex)
+      if (p !== 8 || L !== 13 || w) return null;
+      w = dv.getUint32(p + 8); h = dv.getUint32(p + 12); if (u8[p + 16] !== 8 || u8[p + 18] !== 0 || u8[p + 19] !== 0 || u8[p + 20] !== 0) return null; ct = u8[p + 17]; if (ct !== 0 && ct !== 2) return null; }
+    else if (!w) return null;
+    else if (t === 'tRNS' || t === 'PLTE') return null;
+    else if (t === 'IDAT') { parts.push(u8.subarray(p + 8, p + 8 + L)); len += L; }
+    else if (t === 'IEND') { end = true; break; }
+    p += 12 + L;
+  }
+  if (!end || !w || !h || !len) return null;
+  var z = new Uint8Array(len), o = 0; parts.forEach(function (b) { z.set(b, o); o += b.length; });
+  return { w: w, h: h, comps: ct === 0 ? 1 : 3, filter: 'FlateDecode', data: z, pred: true };
 }
 /** JPEG 크기·색 수 (SOF 마커) */
 function jpegSize(u8) {
